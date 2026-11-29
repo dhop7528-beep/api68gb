@@ -1,235 +1,405 @@
-
-const express = require('express');
-const axios = require('axios');
-const cors = require('cors');
-
-const app = express();
-// Render sẽ tự động cấp PORT qua biến môi trường, mặc định 3000 nếu chạy local
-const PORT = process.env.PORT || 3000;
-
-app.use(cors());
-app.use(express.json());
-
-// Link API lịch sử gốc
-const HISTORY_API_URL = 'http://103.249.117.229:17227/api/68gb/vhmd5';
+'use strict';
 
 /**
- * Hàm lấy dữ liệu lịch sử từ API gốc và sắp xếp tăng dần theo số phiên (cũ -> mới)
+ * 68GB MD5 Pattern Analysis Server (Safe Filter Edition)
+ * Endpoint: /68gb (dự đoán), /68gb/backtest (kiểm tra tỉ lệ thắng)
+ * Deploy Render: Start Command `node server.js`
  */
-async function fetchHistoryData() {
-    try {
-        const response = await axios.get(HISTORY_API_URL, { timeout: 8000 });
-        const jsonData = response.data;
 
-        if (!jsonData || !jsonData.success || !Array.isArray(jsonData.data) || jsonData.data.length === 0) {
-            return { data: null, error: 'Dữ liệu API lịch sử trống hoặc không hợp lệ.' };
-        }
+const Fastify = require('fastify');
+const fetch = require('node-fetch');
 
-        // Sắp xếp tăng dần theo phiên để phân tích đúng chiều thời gian
-        const sortedData = jsonData.data.sort((a, b) => Number(a.phien) - Number(b.phien));
-        return { data: sortedData, error: null };
-    } catch (err) {
-        return { data: null, error: `Lỗi kết nối API lịch sử: ${err.message}` };
+// ---------------------------------------------------------------- config
+const HISTORY_URL = process.env.HISTORY_URL || 'http://103.249.117.229:17227/api/68gb/vhmd5';
+const CACHE_TTL = Number(process.env.CACHE_TTL || 8) * 1000;
+const ANALYZE_WINDOW = Number(process.env.ANALYZE_WINDOW || 20);
+const REQUEST_TIMEOUT = Number(process.env.REQUEST_TIMEOUT || 10) * 1000;
+
+const app = Fastify({ logger: true });
+const cache = { ts: 0, list: null };
+
+// ---------------------------------------------------------------- fetch & normalize
+async function fetchHistory(force = false) {
+  const now = Date.now();
+  if (!force && cache.list && now - cache.ts < CACHE_TTL) {
+    return { list: cache.list, cached: true };
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT);
+    const res = await fetch(HISTORY_URL, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error(`upstream ${res.status}`);
+    
+    const rawData = await res.json();
+    if (!rawData.success || !rawData.data) {
+      throw new Error('Invalid response format from 68GB API');
     }
+
+    // API trả về mới nhất trước, đảo ngược thành cũ -> mới
+    const list = rawData.data.slice().reverse().map(item => ({
+      id: item.phien,
+      result: item.result === 'Tài' ? 'TAI' : 'XIU',
+      point: item.sum,
+      dices: item.dice.split('-').map(Number),
+      md5: item.md5
+    }));
+
+    cache.ts = now;
+    cache.list = list;
+    return { list, cached: false };
+  } catch (err) {
+    app.log.error({ err: String(err) }, 'fetch failed');
+    if (cache.list) {
+      app.log.warn('serving stale cache');
+      return { list: cache.list, cached: true, stale: true };
+    }
+    throw err;
+  }
 }
 
-/**
- * Thuật toán VIP phân tích Pattern thực tế (Không random)
- * Nhận diện cầu bệt, cầu 1-1, 2-2, 1-2-1, 1-2-3 và lực điểm xúc xắc để quyết định THEO CẦU hay BẺ CẦU
- */
-function analyzePatternVIP(history) {
-    // Chuyển đổi kết quả sang dạng ký hiệu T (Tài) và X (Xỉu)
-    const seq = history.map(item => item.result.trim().toLowerCase() === 'tài' ? 'T' : 'X');
-    const sums = history.map(item => Number(item.sum));
-
-    const n = seq.length;
-    const lastItem = history[n - 1];
-    const nextPhien = Number(lastItem.phien) + 1;
-
-    // Chuỗi pattern 12 phiên gần nhất
-    const recentPattern = seq.slice(-12).join('-');
-
-    // Tính độ dài dây bệt hiện tại ở cuối chuỗi
-    const currentChar = seq[n - 1];
-    let streak = 0;
-    for (let i = n - 1; i >= 0; i--) {
-        if (seq[i] === currentChar) {
-            streak++;
-        } else {
-            break;
-        }
-    }
-
-    let predictionChar = currentChar;
-    let confidence = 70.0;
-    let reason = '';
-    let strategy = '';
-
-    // --- TẦNG 1: PHÂN TÍCH CẦU BỆT (STREAK >= 4) ---
-    if (streak >= 4) {
-        const last3Sums = sums.slice(-3);
-        if (currentChar === 'T') {
-            // Tài bệt nhưng điểm giảm dần về sát mốc 11 -> Dấu hiệu hụt hơi, bẻ cầu
-            if (last3Sums[last3Sums.length - 1] <= 11 && last3Sums[0] > last3Sums[last3Sums.length - 1]) {
-                predictionChar = 'X';
-                confidence = 86.5;
-                strategy = 'BẺ CẦU';
-                reason = `Cầu bệt Tài dây ${streak} nhưng tổng điểm đang suy yếu về mốc biên (${last3Sums[last3Sums.length - 1]} điểm). Tín hiệu đảo chiều sang Xỉu cực cao.`;
-            } else if (streak >= 7) {
-                predictionChar = 'X';
-                confidence = 89.0;
-                strategy = 'BẺ CẦU';
-                reason = `Cầu bệt Tài đã kéo dài tới ${streak} tay (chạm ngưỡng bão hòa). Thuật toán ưu tiên bẻ gãy chuỗi sang Xỉu.`;
-            } else {
-                predictionChar = 'T';
-                confidence = 84.0;
-                strategy = 'THEO CẦU';
-                reason = `Cầu bệt Tài đang vào form đẹp (dây ${streak}), lực xúc xắc duy trì ổn định. Tiếp tục theo bệt.`;
-            }
-        } else {
-            // Xỉu bệt nhưng điểm tăng dần lên sát mốc 10 -> Dấu hiệu đảo chiều sang Tài
-            if (last3Sums[last3Sums.length - 1] >= 10 && last3Sums[0] < last3Sums[last3Sums.length - 1]) {
-                predictionChar = 'T';
-                confidence = 86.5;
-                strategy = 'BẺ CẦU';
-                reason = `Cầu bệt Xỉu dây ${streak} nhưng tổng điểm đang đẩy sát biên trên (${last3Sums[last3Sums.length - 1]} điểm). Khả năng cao bẻ sang Tài.`;
-            } else if (streak >= 7) {
-                predictionChar = 'T';
-                confidence = 89.0;
-                strategy = 'BẺ CẦU';
-                reason = `Cầu bệt Xỉu đạt đỉnh ${streak} tay liên tiếp. Áp dụng quy tắc hồi quy xác suất để bẻ sang Tài.`;
-            } else {
-                predictionChar = 'X';
-                confidence = 84.0;
-                strategy = 'THEO CẦU';
-                reason = `Đang chạy dây bệt Xỉu (${streak} phiên liên tiếp), nhịp cầu chưa có dấu hiệu hụt hơi. Đánh theo cầu.`;
-            }
-        }
-    }
-    // --- TẦNG 2: PHÂN TÍCH CẦU NGẮN & CẦU ĐỐI XỨNG (STREAK < 4) ---
-    else if (n >= 4) {
-        const tail4 = seq.slice(-4).join('');
-        const tail5 = n >= 5 ? seq.slice(-5).join('') : '';
-
-        // 1. Nhận diện Cầu 1-1 (T-X-T-X hoặc X-T-X-T)
-        if (tail4 === 'TXTX' || tail4 === 'XTXT') {
-            predictionChar = currentChar === 'X' ? 'T' : 'X';
-            confidence = 85.5;
-            strategy = 'THEO CẦU 1-1';
-            reason = `Phát hiện nhịp cầu ngắn 1-1 (${seq.slice(-4).join('-')}) đang chạy rất đều. Tiếp tục bắt nhịp đảo luân phiên.`;
-        }
-        // 2. Nhận diện Cầu 2-2 (T-T-X-X hoặc X-X-T-T)
-        else if (tail4 === 'TTXX' || tail4 === 'XXTT') {
-            if (tail4 === 'TTXX') {
-                predictionChar = 'T';
-                reason = 'Hình thành cầu cặp 2-2 (T-T-X-X). Phiên tiếp theo mở đầu cặp Tài mới.';
-            } else {
-                predictionChar = 'X';
-                reason = 'Hình thành cầu cặp 2-2 (X-X-T-T). Phiên tiếp theo mở đầu cặp Xỉu mới.';
-            }
-            confidence = 82.0;
-            strategy = 'THEO CẦU 2-2';
-        }
-        // 3. Nhận diện Cầu 1-2-2 tiến lên 1-2-3
-        else if (tail5 === 'TXXTT' || tail5 === 'XTTXX') {
-            predictionChar = currentChar;
-            confidence = 79.5;
-            strategy = 'THEO CẦU 1-2-3';
-            reason = `Cầu đang phát triển theo thế 1-2-2 (${seq.slice(-5).join('-')}), ưu tiên đánh thuận theo đà lên tay thứ 3.`;
-        }
-        // 4. Nhận diện Cầu 1-2-1
-        else if (tail4 === 'TXXT' || tail4 === 'XTTX') {
-            predictionChar = currentChar;
-            confidence = 78.0;
-            strategy = 'THEO NHỊP 1-2';
-            reason = `Xuất hiện mẫu cầu ngắn 1-2-1 (${seq.slice(-4).join('-')}), dự đoán lặp lại vế đôi ở phiên kế tiếp.`;
-        }
-        // 5. Dây 3 tay liên tiếp
-        else if (streak === 3) {
-            predictionChar = currentChar;
-            confidence = 77.5;
-            strategy = 'THEO ĐÀ BỆT';
-            reason = `Cầu đã đi được 3 tay ${currentChar === 'T' ? 'Tài' : 'Xỉu'} liên tiếp, dấu hiệu chớm hình thành cầu bệt. Đánh theo cầu.`;
-        }
-        // 6. Dây 2 tay liên tiếp -> Dựa vào lực điểm tổng để theo tay 3 hoặc bẻ về 2-1
-        else if (streak === 2) {
-            const lastSum = sums[n - 1];
-            if ((currentChar === 'T' && lastSum >= 14) || (currentChar === 'X' && lastSum <= 7)) {
-                predictionChar = currentChar;
-                confidence = 76.5;
-                strategy = 'THEO CẦU';
-                reason = `Cầu đôi ${currentChar === 'T' ? 'Tài' : 'Xỉu'} có tổng điểm cực mạnh (${lastSum} điểm), lực cầu còn dư địa đi tiếp tay 3.`;
-            } else {
-                predictionChar = currentChar === 'T' ? 'X' : 'T';
-                confidence = 75.0;
-                strategy = 'BẺ NHỊP NGẮN';
-                reason = `Cầu ngắn đi 2 tay với điểm số trung bình (${lastSum} điểm), dễ gãy sang cầu 2-1. Chốt bẻ ngược.`;
-            }
-        }
-        // 7. Cầu biến động -> Tính trung bình động 5 phiên
-        else {
-            const recentSums = sums.slice(-5);
-            const avgSum = recentSums.reduce((a, b) => a + b, 0) / recentSums.length;
-            if (avgSum > 10.5) {
-                predictionChar = 'X';
-                reason = `Cầu ngắn đang biến động, trung bình điểm 5 phiên nghiêng mạnh về Tài (${avgSum.toFixed(1)}đ). Bắt nhịp cân bằng sang Xỉu.`;
-            } else {
-                predictionChar = 'T';
-                reason = `Cầu ngắn đang biến động, trung bình điểm 5 phiên nghiêng về Xỉu (${avgSum.toFixed(1)}đ). Bắt nhịp cân bằng sang Tài.`;
-            }
-            confidence = 73.5;
-            strategy = 'CÂN BẰNG ĐIỂM';
-        }
-    }
-    // --- DỰ PHÒNG NẾU LỊCH SỬ TRẢ VỀ QUÁ ÍT (< 4 PHIÊN) ---
+// ---------------------------------------------------------------- pattern math
+function getStreaks(results) {
+  const out = [];
+  let cur = null, len = 0;
+  for (const v of results) {
+    if (v === cur) len++;
     else {
-        predictionChar = currentChar === 'X' ? 'T' : 'X';
-        confidence = 68.0;
-        strategy = 'CẦU NGẮN';
-        reason = 'Dữ liệu lịch sử ngắn, áp dụng thuật toán đảo chiều cơ bản dựa trên phiên liền kề.';
+      if (cur !== null) out.push([cur, len]);
+      cur = v;
+      len = 1;
     }
-
-    const dudoanText = predictionChar === 'T' ? 'Tài' : 'Xỉu';
-
-    return {
-        success: true,
-        phiendudoan: nextPhien,
-        dudoan: dudoanText,
-        dotincay: `${confidence}%`,
-        patten: recentPattern,
-        chienthuat: strategy,
-        lido: reason,
-        phien_gan_nhat: {
-            phien: lastItem.phien,
-            ket_qua: lastItem.result,
-            xuc_xac: lastItem.dice,
-            tong: lastItem.sum
-        }
-    };
+  }
+  if (cur !== null) out.push([cur, len]);
+  return out;
 }
 
-// Route mặc định kiểm tra server sống (tránh Render báo lỗi healthcheck)
-app.get('/', (req, res) => {
-    res.json({
-        status: 'Online',
-        message: 'API Dự đoán Tài Xỉu MD5 đang hoạt động. Truy cập /vanhoa để lấy dữ liệu dự đoán.'
-    });
-});
+function currentStreak(results) {
+  const s = getStreaks(results);
+  return s.length ? s[s.length - 1] : ['', 0];
+}
 
-// Endpoint chính trả về dự đoán tự động
-app.get('/vanhoa', async (req, res) => {
-    const { data, error } = await fetchHistoryData();
-    if (error) {
-        return res.status(500).json({
-            success: false,
-            message: error
-        });
+function alternateRatio(results) {
+  if (results.length < 2) return 0;
+  let alt = 0;
+  for (let i = 1; i < results.length; i++) if (results[i] !== results[i - 1]) alt++;
+  return alt / (results.length - 1);
+}
+
+function pairRatio(results) {
+  if (results.length < 2) return 0;
+  let matches = 0, total = 0;
+  for (let i = 0; i < results.length - 1; i += 2) {
+    total++;
+    if (results[i] === results[i + 1]) matches++;
+  }
+  return total ? matches / total : 0;
+}
+
+function blockUniformRatio(results, size) {
+  const blocks = [];
+  for (let i = 0; i + size <= results.length; i += size) {
+    blocks.push(results.slice(i, i + size));
+  }
+  if (!blocks.length) return 0;
+  const uniform = blocks.filter(b => new Set(b).size === 1).length;
+  return uniform / blocks.length;
+}
+
+function tripleRatio(results) {
+  if (results.length < 3) return 0;
+  let cnt = 0, total = 0;
+  for (let i = 0; i + 2 < results.length; i++) {
+    total++;
+    if (results[i] === results[i + 1] && results[i + 1] === results[i + 2]) cnt++;
+  }
+  return total ? cnt / total : 0;
+}
+
+function zigzagDepth(results) {
+  if (results.length < 4) return 0;
+  let depth = 0;
+  for (let i = 1; i < results.length; i++) if (results[i] !== results[i - 1]) depth++;
+  return depth / (results.length - 1);
+}
+
+function standardDeviation(points) {
+  if (points.length === 0) return 0;
+  const avg = points.reduce((a, b) => a + b, 0) / points.length;
+  const variance = points.reduce((a, b) => a + Math.pow(b - avg, 2), 0) / points.length;
+  return Math.sqrt(variance);
+}
+
+// ---------------------------------------------------------------- detect & decide
+function detectPatterns(results, points) {
+  const labels = [];
+  const m = {};
+
+  const [sval, slen] = currentStreak(results);
+  labels.push(`bệt_${sval.toLowerCase()}_${slen}`);
+  m.streakVal = sval;
+  m.streakLen = slen;
+
+  const ar = alternateRatio(results);
+  labels.push(`dao_1_1_${ar.toFixed(2)}`);
+  m.altRatio = ar;
+
+  const pr = pairRatio(results);
+  labels.push(`cap_doi_${pr.toFixed(2)}`);
+  m.pairRatio = pr;
+
+  for (const size of [3, 4]) {
+    const br = blockUniformRatio(results, size);
+    labels.push(`khuon_${size}_${br.toFixed(2)}`);
+    m[`block_${size}`] = br;
+  }
+
+  const tr = tripleRatio(results);
+  labels.push(`kep_3_${tr.toFixed(2)}`);
+  m.tripleRatio = tr;
+
+  const zz = zigzagDepth(results);
+  labels.push(`zigzag_${zz.toFixed(2)}`);
+  m.zigzag = zz;
+
+  const recent = points.slice(-10);
+  const avg = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
+  const stdDev = standardDeviation(recent);
+  labels.push(`avg_point_10_${avg.toFixed(1)}`);
+  labels.push(`stddev_10_${stdDev.toFixed(2)}`);
+  m.avgPoint = avg;
+  m.stdDev = stdDev;
+
+  let ft = 0, fx = 0;
+  for (const v of results) {
+    if (v === 'TAI') ft++;
+    else if (v === 'XIU') fx++;
+  }
+  labels.push(`freq_${ft}T_${fx}X`);
+  m.freqTai = ft;
+  m.freqXiu = fx;
+  m.total = results.length;
+
+  return { labels, metrics: m };
+}
+
+function decide(m) {
+  const { streakVal, streakLen, altRatio, pairRatio, freqTai, freqXiu, total, avgPoint, stdDev, tripleRatio, zigzag } = m;
+
+  // --- SAFE FILTER CHO 68GB ---
+  // Nếu 20 phiên đảo liên tục quá cao (bịp), hoặc độ lệch chuẩn điểm quá lớn (loạn cầu) -> bỏ qua
+  if (altRatio >= 0.85) {
+    return {
+      pred: 'SKIP',
+      conf: 'thấp',
+      reason: `Bịp cầu! Tỉ lệ đảo 1-1 quá cao (${(altRatio * 100).toFixed(0)}%). Rủi ro đoán sai rất lớn, khuyên bỏ qua phiên này.`
+    };
+  }
+
+  if (stdDev > 3.5 && altRatio < 0.6) {
+    return {
+      pred: 'SKIP',
+      conf: 'thấp',
+      reason: `Cầu nhiễu loạn (Độ lệch chuẩn điểm = ${stdDev.toFixed(1)}). Không có pattern an toàn, khuyên bỏ qua.`
+    };
+  }
+
+  // --- LOGIC CẦU CHUẨN ---
+  if (streakLen >= 4) {
+    return {
+      pred: streakVal,
+      conf: streakLen === 4 ? 'vừa' : 'thấp',
+      reason: `Bệt ${streakVal} ${streakLen} phiên. Bệt càng dài, rủi ro gãy càng cao.`
+    };
+  }
+  if (altRatio >= 0.65 && altRatio < 0.85) {
+    const pred = streakVal === 'TAI' ? 'XIU' : 'TAI';
+    return {
+      pred,
+      conf: 'vừa',
+      reason: `Đảo 1-1 ở mức an toàn (${(altRatio * 100).toFixed(0)}%) — đoán nhịp đảo tiếp theo.`
+    };
+  }
+  if (pairRatio >= 0.6) {
+    return {
+      pred: streakVal,
+      conf: 'vừa',
+      reason: `Cầu đôi chiếm ${(pairRatio * 100).toFixed(0)}% — đoán giữ nhịp ${streakVal}.`
+    };
+  }
+  if (tripleRatio >= 0.2) {
+    const pred = streakVal === 'TAI' ? 'XIU' : 'TAI';
+    return {
+      pred,
+      conf: 'thấp',
+      reason: `Cầu kép 3 xuất hiện ${(tripleRatio * 100).toFixed(0)}% — nghiêng đảo sau kép.`
+    };
+  }
+  if (zigzag >= 0.7) {
+    const pred = streakVal === 'TAI' ? 'XIU' : 'TAI';
+    return {
+      pred,
+      conf: 'vừa',
+      reason: `Zigzag ${(zigzag * 100).toFixed(0)}% — chuỗi đảo mạnh, đoán ${pred}.`
+    };
+  }
+  if (Math.max(freqTai, freqXiu) >= Math.floor(total * 0.65)) {
+    const pred = freqTai > freqXiu ? 'XIU' : 'TAI';
+    return {
+      pred,
+      conf: 'thấp',
+      reason: `Thiên lệch ${freqTai}T/${freqXiu}X — kỳ vọng hồi quy, độ tin cậy thấp.`
+    };
+  }
+  const pred = avgPoint > 10.5 ? 'TAI' : 'XIU';
+  return {
+    pred,
+    conf: 'thấp',
+    reason: `Không cầu rõ. Điểm TB = ${avgPoint.toFixed(1)}, nghiêng nhẹ ${pred}.`
+  };
+}
+
+// ---------------------------------------------------------------- backtest
+function runBacktest(rows, window) {
+  const results = rows.map(r => r.result);
+  const points = rows.map(r => r.point);
+  const detail = [];
+  let correct = 0, skipped = 0;
+
+  for (let i = window; i < results.length; i++) {
+    const pastRes = results.slice(i - window, i);
+    const pastPts = points.slice(i - window, i);
+    const { metrics } = detectPatterns(pastRes, pastPts);
+    const { pred, conf } = decide(metrics);
+    const actual = results[i];
+
+    if (pred === 'SKIP') {
+      skipped++;
+      detail.push({
+        phien: rows[i].id,
+        du_doan: 'SKIP',
+        thuc_te: actual,
+        dung: null,
+        do_tin_cay: conf
+      });
+      continue;
     }
 
-    const result = analyzePatternVIP(data);
-    return res.json(result);
+    const ok = pred === actual;
+    if (ok) correct++;
+    detail.push({
+      phien: rows[i].id,
+      du_doan: pred,
+      thuc_te: actual,
+      dung: ok,
+      do_tin_cay: conf
+    });
+  }
+
+  const tested = detail.length - skipped;
+  return {
+    so_phien_test: detail.length,
+    so_bo_qua: skipped,
+    so_danh: tested,
+    so_dung: correct,
+    so_sai: tested - correct,
+    ti_le_dung: tested ? Number((correct / tested).toFixed(4)) : 0,
+    chi_tiet: detail.slice(-50)
+  };
+}
+
+// ---------------------------------------------------------------- routes
+app.get('/', async () => ({
+  service: '68gb-md5-pattern',
+  status: 'ok',
+  endpoints: ['/68gb', '/68gb/backtest', '/health']
+}));
+
+app.get('/health', async () => ({
+  status: 'ok',
+  cache_age: Math.round((Date.now() - cache.ts) / 1000)
+}));
+
+app.get('/68gb', {
+  schema: {
+    querystring: {
+      type: 'object',
+      properties: {
+        window: { type: 'integer', minimum: 10, maximum: 100, default: ANALYZE_WINDOW }
+      }
+    }
+  }
+}, async (req, reply) => {
+  const window = req.query.window || ANALYZE_WINDOW;
+  let data;
+  try {
+    data = await fetchHistory();
+  } catch (e) {
+    return reply.code(502).send({ error: `upstream error: ${String(e)}` });
+  }
+  const rows = data.list;
+  if (rows.length < window) {
+    return reply.code(400).send({ error: `cần ít nhất ${window} phiên, hiện có ${rows.length}` });
+  }
+  const recent = rows.slice(-window);
+  const results = recent.map(r => r.result);
+  const points = recent.map(r => r.point);
+  const { labels, metrics } = detectPatterns(results, points);
+  const { pred, conf, reason } = decide(metrics);
+  const latestId = rows[rows.length - 1].id;
+
+  return {
+    game: '68GB_MD5',
+    phien_du_doan: latestId + 1,
+    du_doan: pred,
+    do_tin_cay: conf,
+    pattern: labels,
+    ly_do: reason,
+    canh_bao: 'Có bộ lọc an toàn. Nếu dự đoán là SKIP, khuyên bạn nên bỏ qua phiên này.'
+  };
 });
 
-app.listen(PORT, () => {
-    console.log(`Server đang chạy tại cổng ${PORT}`);
+app.get('/68gb/backtest', {
+  schema: {
+    querystring: {
+      type: 'object',
+      properties: {
+        window: { type: 'integer', minimum: 10, maximum: 50, default: 20 },
+        limit: { type: 'integer', minimum: 20, maximum: 500, default: 200 }
+      }
+    }
+  }
+}, async (req, reply) => {
+  const window = req.query.window || 20;
+  const limit = req.query.limit || 200;
+  let data;
+  try {
+    data = await fetchHistory();
+  } catch (e) {
+    return reply.code(502).send({ error: `upstream error: ${String(e)}` });
+  }
+  if (data.list.length < window + 5) {
+    return reply.code(400).send({ error: 'không đủ dữ liệu để backtest' });
+  }
+  const sample = data.list.length > limit ? data.list.slice(-limit) : data.list;
+  return runBacktest(sample, window);
+});
+
+// ---------------------------------------------------------------- start
+const start = async () => {
+  try {
+    const port = Number(process.env.PORT || 3000);
+    await app.listen({ port, host: '0.0.0.0' });
+    app.log.info(`listening on ${port}`);
+  } catch (err) {
+    app.log.error(err);
+    process.exit(1);
+  }
+};
+
+start();
+
+process.on('SIGTERM', async () => {
+  await app.close();
+  process.exit(0);
 });
