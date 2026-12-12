@@ -1,48 +1,40 @@
+// language: JavaScript (Node.js, CommonJS), file: server.js
+// target: Render, Node 18+, fastify 4
 'use strict';
-
-/**
- * 68GB MD5 Pattern Analysis Server (Safe Filter Edition)
- * Endpoint: /68gb (dự đoán), /68gb/backtest (kiểm tra tỉ lệ thắng)
- * Deploy Render: Start Command `node server.js`
- */
 
 const Fastify = require('fastify');
 const fetch = require('node-fetch');
 
 // ---------------------------------------------------------------- config
-const HISTORY_URL = process.env.HISTORY_URL || 'http://103.249.117.229:17227/api/68gb/vhmd5';
-const CACHE_TTL = Number(process.env.CACHE_TTL || 8) * 1000;
-const ANALYZE_WINDOW = Number(process.env.ANALYZE_WINDOW || 20);
-const REQUEST_TIMEOUT = Number(process.env.REQUEST_TIMEOUT || 10) * 1000;
+const HISTORY_URL   = process.env.HISTORY_URL   || 'http://103.249.117.229:17227/api/68gb/vhmd5';
+const CACHE_TTL     = Number(process.env.CACHE_TTL     || 6)  * 1000;
+const REQUEST_TTL   = Number(process.env.REQUEST_TIMEOUT || 10) * 1000;
+const DEFAULT_WIN   = Number(process.env.ANALYZE_WINDOW  || 30);
 
 const app = Fastify({ logger: true });
 const cache = { ts: 0, list: null };
 
-// ---------------------------------------------------------------- fetch & normalize
+// ---------------------------------------------------------------- fetch
 async function fetchHistory(force = false) {
   const now = Date.now();
-  if (!force && cache.list && now - cache.ts < CACHE_TTL) {
+  if (!force && cache.list && now - cache.ts < CACHE_TTL)
     return { list: cache.list, cached: true };
-  }
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT);
-    const res = await fetch(HISTORY_URL, { signal: ctrl.signal });
-    clearTimeout(timer);
-    if (!res.ok) throw new Error(`upstream ${res.status}`);
-    
-    const rawData = await res.json();
-    if (!rawData.success || !rawData.data) {
-      throw new Error('Invalid response format from 68GB API');
-    }
 
-    // API trả về mới nhất trước, đảo ngược thành cũ -> mới
-    const list = rawData.data.slice().reverse().map(item => ({
-      id: item.phien,
-      result: item.result === 'Tài' ? 'TAI' : 'XIU',
-      point: item.sum,
-      dices: item.dice.split('-').map(Number),
-      md5: item.md5
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TTL);
+  try {
+    const res = await fetch(HISTORY_URL, { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`upstream ${res.status}`);
+    const raw = await res.json();
+    if (!raw.success || !Array.isArray(raw.data))
+      throw new Error('bad upstream shape');
+
+    const list = raw.data.slice().reverse().map(it => ({
+      id:     it.phien,
+      result: it.result === 'Tài' ? 'TAI' : 'XIU',
+      point:  it.sum,
+      dices:  String(it.dice).split('-').map(Number),
+      md5:    it.md5
     }));
 
     cache.ts = now;
@@ -50,254 +42,192 @@ async function fetchHistory(force = false) {
     return { list, cached: false };
   } catch (err) {
     app.log.error({ err: String(err) }, 'fetch failed');
-    if (cache.list) {
-      app.log.warn('serving stale cache');
-      return { list: cache.list, cached: true, stale: true };
-    }
+    if (cache.list) return { list: cache.list, cached: true, stale: true };
     throw err;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-// ---------------------------------------------------------------- pattern math
-function getStreaks(results) {
+// ---------------------------------------------------------------- primitives
+const OTHER = v => (v === 'TAI' ? 'XIU' : 'TAI');
+
+function streaks(results) {
   const out = [];
   let cur = null, len = 0;
   for (const v of results) {
     if (v === cur) len++;
-    else {
-      if (cur !== null) out.push([cur, len]);
-      cur = v;
-      len = 1;
-    }
+    else { if (cur) out.push([cur, len]); cur = v; len = 1; }
   }
-  if (cur !== null) out.push([cur, len]);
+  if (cur) out.push([cur, len]);
   return out;
 }
+const curStreak = r => { const s = streaks(r); return s.length ? s[s.length - 1] : ['', 0]; };
 
-function currentStreak(results) {
-  const s = getStreaks(results);
-  return s.length ? s[s.length - 1] : ['', 0];
-}
+const altRatio = r => {
+  if (r.length < 2) return 0;
+  let n = 0;
+  for (let i = 1; i < r.length; i++) if (r[i] !== r[i - 1]) n++;
+  return n / (r.length - 1);
+};
 
-function alternateRatio(results) {
-  if (results.length < 2) return 0;
-  let alt = 0;
-  for (let i = 1; i < results.length; i++) if (results[i] !== results[i - 1]) alt++;
-  return alt / (results.length - 1);
-}
+const pairRatio = r => {
+  if (r.length < 2) return 0;
+  let m = 0, t = 0;
+  for (let i = 0; i + 1 < r.length; i += 2) { t++; if (r[i] === r[i + 1]) m++; }
+  return t ? m / t : 0;
+};
 
-function pairRatio(results) {
-  if (results.length < 2) return 0;
-  let matches = 0, total = 0;
-  for (let i = 0; i < results.length - 1; i += 2) {
-    total++;
-    if (results[i] === results[i + 1]) matches++;
+const tripleRatio = r => {
+  if (r.length < 3) return 0;
+  let c = 0, t = 0;
+  for (let i = 0; i + 2 < r.length; i++) {
+    t++;
+    if (r[i] === r[i + 1] && r[i + 1] === r[i + 2]) c++;
   }
-  return total ? matches / total : 0;
-}
+  return t ? c / t : 0;
+};
 
-function blockUniformRatio(results, size) {
-  const blocks = [];
-  for (let i = 0; i + size <= results.length; i += size) {
-    blocks.push(results.slice(i, i + size));
+const zigzag = r => {
+  if (r.length < 4) return 0;
+  let d = 0;
+  for (let i = 1; i < r.length; i++) if (r[i] !== r[i - 1]) d++;
+  return d / (r.length - 1);
+};
+
+const stddev = arr => {
+  if (!arr.length) return 0;
+  const m = arr.reduce((a, b) => a + b, 0) / arr.length;
+  return Math.sqrt(arr.reduce((a, b) => a + (b - m) ** 2, 0) / arr.length);
+};
+
+// ---------------------------------------------------------------- markov
+// đếm chuyển trạng thái trên cửa sổ trượt ngắn để bắt nhịp cục bộ
+function markovPredict(results, order = 2) {
+  if (results.length < order + 1) return { pred: null, p: 0 };
+  const key = results.slice(-order).join('');
+  let t = 0, x = 0;
+  for (let i = order; i < results.length; i++) {
+    const k = results.slice(i - order, i).join('');
+    if (k !== key) continue;
+    if (results[i] === 'TAI') t++; else x++;
   }
-  if (!blocks.length) return 0;
-  const uniform = blocks.filter(b => new Set(b).size === 1).length;
-  return uniform / blocks.length;
+  const total = t + x;
+  if (!total) return { pred: null, p: 0 };
+  const pT = t / total, pX = x / total;
+  return pT >= pX
+    ? { pred: 'TAI', p: pT, sample: total }
+    : { pred: 'XIU', p: pX, sample: total };
 }
 
-function tripleRatio(results) {
-  if (results.length < 3) return 0;
-  let cnt = 0, total = 0;
-  for (let i = 0; i + 2 < results.length; i++) {
-    total++;
-    if (results[i] === results[i + 1] && results[i + 1] === results[i + 2]) cnt++;
-  }
-  return total ? cnt / total : 0;
-}
+// ---------------------------------------------------------------- scoring ensemble
+// trả về điểm cho TAI và XIU, cộng dồn weight từ nhiều tín hiệu
+function scoreSignals(results, points) {
+  const s = { TAI: 0, XIU: 0 };
+  const notes = [];
+  const add = (side, w, note) => { if (!side) return; s[side] += w; notes.push(`${note} (+${w.toFixed(2)} ${side})`); };
 
-function zigzagDepth(results) {
-  if (results.length < 4) return 0;
-  let depth = 0;
-  for (let i = 1; i < results.length; i++) if (results[i] !== results[i - 1]) depth++;
-  return depth / (results.length - 1);
-}
+  const [sv, sl] = curStreak(results);
+  // bệt: 2-3 phiên → giữ nhịp; 4+ → đảo (mean reversion mạnh)
+  if (sl === 2) add(sv, 0.8, `bệt ${sl}`);
+  else if (sl === 3) add(sv, 1.0, `bệt ${sl}`);
+  else if (sl >= 4) add(OTHER(sv), 1.4 + (sl - 4) * 0.3, `bệt dài ${sl} → đảo`);
 
-function standardDeviation(points) {
-  if (points.length === 0) return 0;
-  const avg = points.reduce((a, b) => a + b, 0) / points.length;
-  const variance = points.reduce((a, b) => a + Math.pow(b - avg, 2), 0) / points.length;
-  return Math.sqrt(variance);
-}
-
-// ---------------------------------------------------------------- detect & decide
-function detectPatterns(results, points) {
-  const labels = [];
-  const m = {};
-
-  const [sval, slen] = currentStreak(results);
-  labels.push(`bệt_${sval.toLowerCase()}_${slen}`);
-  m.streakVal = sval;
-  m.streakLen = slen;
-
-  const ar = alternateRatio(results);
-  labels.push(`dao_1_1_${ar.toFixed(2)}`);
-  m.altRatio = ar;
+  const ar = altRatio(results);
+  if (ar >= 0.75) add(OTHER(sv), 1.3, `đảo ${(ar*100).toFixed(0)}%`);
+  else if (ar >= 0.55) add(OTHER(sv), 0.9, `đảo nhẹ ${(ar*100).toFixed(0)}%`);
+  else if (ar <= 0.3)  add(sv, 0.7, `bám nhịp ${(ar*100).toFixed(0)}%`);
 
   const pr = pairRatio(results);
-  labels.push(`cap_doi_${pr.toFixed(2)}`);
-  m.pairRatio = pr;
-
-  for (const size of [3, 4]) {
-    const br = blockUniformRatio(results, size);
-    labels.push(`khuon_${size}_${br.toFixed(2)}`);
-    m[`block_${size}`] = br;
-  }
+  if (pr >= 0.65) add(sv, 1.0, `cầu đôi ${(pr*100).toFixed(0)}%`);
 
   const tr = tripleRatio(results);
-  labels.push(`kep_3_${tr.toFixed(2)}`);
-  m.tripleRatio = tr;
+  if (tr >= 0.15) add(OTHER(sv), 0.8, `kép 3 ${(tr*100).toFixed(0)}%`);
 
-  const zz = zigzagDepth(results);
-  labels.push(`zigzag_${zz.toFixed(2)}`);
-  m.zigzag = zz;
+  const zz = zigzag(results);
+  if (zz >= 0.72) add(OTHER(sv), 0.9, `zigzag ${(zz*100).toFixed(0)}%`);
 
-  const recent = points.slice(-10);
-  const avg = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
-  const stdDev = standardDeviation(recent);
-  labels.push(`avg_point_10_${avg.toFixed(1)}`);
-  labels.push(`stddev_10_${stdDev.toFixed(2)}`);
-  m.avgPoint = avg;
-  m.stdDev = stdDev;
-
-  let ft = 0, fx = 0;
-  for (const v of results) {
-    if (v === 'TAI') ft++;
-    else if (v === 'XIU') fx++;
+  // markov order-2 và order-3
+  for (const ord of [2, 3]) {
+    const mk = markovPredict(results, ord);
+    if (mk.pred && mk.sample >= 5) {
+      // weight tỉ lệ với độ lệch khỏi 0.5 và sample size
+      const w = (mk.p - 0.5) * 4 * Math.min(1, mk.sample / 20);
+      if (w > 0) add(mk.pred, w, `markov${ord} p=${mk.p.toFixed(2)}`);
+    }
   }
-  labels.push(`freq_${ft}T_${fx}X`);
-  m.freqTai = ft;
-  m.freqXiu = fx;
-  m.total = results.length;
 
-  return { labels, metrics: m };
+  // điểm trung bình gần → thiên lệch nhẹ
+  const recentPts = points.slice(-10);
+  if (recentPts.length >= 5) {
+    const avg = recentPts.reduce((a, b) => a + b, 0) / recentPts.length;
+    const sd  = stddev(recentPts);
+    if (sd > 2.2) {
+      // điểm phân tán → nghiêng theo avg: >10.5 tài, <10.5 xỉu
+      add(avg > 10.5 ? 'TAI' : 'XIU', 0.4, `avg ${avg.toFixed(1)} sd ${sd.toFixed(1)}`);
+    }
+  }
+
+  // tần suất dài hạn nhẹ — chỉ để cân bằng khi lệch quá đà
+  const t = results.filter(v => v === 'TAI').length;
+  const x = results.length - t;
+  const dom = Math.max(t, x), min = Math.min(t, x);
+  if (dom / results.length >= 0.68) add(t > x ? 'XIU' : 'TAI', 0.5, `hồi quy ${t}T/${x}X`);
+
+  return { s, notes };
 }
 
-function decide(m) {
-  const { streakVal, streakLen, altRatio, pairRatio, freqTai, freqXiu, total, avgPoint, stdDev, tripleRatio, zigzag } = m;
+// ---------------------------------------------------------------- decide
+function decide(results, points) {
+  const { s, notes } = scoreSignals(results, points);
+  const total = s.TAI + s.XIU;
+  if (total < 0.4)
+    return { pred: 'SKIP', conf: 'thấp', reason: 'không đủ tín hiệu, bỏ qua', score: s };
 
-  // --- SAFE FILTER CHO 68GB ---
-  // Nếu 20 phiên đảo liên tục quá cao (bịp), hoặc độ lệch chuẩn điểm quá lớn (loạn cầu) -> bỏ qua
-  if (altRatio >= 0.85) {
-    return {
-      pred: 'SKIP',
-      conf: 'thấp',
-      reason: `Bịp cầu! Tỉ lệ đảo 1-1 quá cao (${(altRatio * 100).toFixed(0)}%). Rủi ro đoán sai rất lớn, khuyên bỏ qua phiên này.`
-    };
-  }
+  const winner = s.TAI >= s.XIU ? 'TAI' : 'XIU';
+  const loser  = OTHER(winner);
+  const margin = s[winner] - s[loser];
+  const ratio  = s[winner] / total;
 
-  if (stdDev > 3.5 && altRatio < 0.6) {
-    return {
-      pred: 'SKIP',
-      conf: 'thấp',
-      reason: `Cầu nhiễu loạn (Độ lệch chuẩn điểm = ${stdDev.toFixed(1)}). Không có pattern an toàn, khuyên bỏ qua.`
-    };
-  }
+  // safe-skip: chỉ khi hai bên gần như hòa hoàn toàn
+  if (margin < 0.25) return { pred: 'SKIP', conf: 'thấp', reason: `hòa tín hiệu (Δ=${margin.toFixed(2)})`, score: s };
 
-  // --- LOGIC CẦU CHUẨN ---
-  if (streakLen >= 4) {
-    return {
-      pred: streakVal,
-      conf: streakLen === 4 ? 'vừa' : 'thấp',
-      reason: `Bệt ${streakVal} ${streakLen} phiên. Bệt càng dài, rủi ro gãy càng cao.`
-    };
-  }
-  if (altRatio >= 0.65 && altRatio < 0.85) {
-    const pred = streakVal === 'TAI' ? 'XIU' : 'TAI';
-    return {
-      pred,
-      conf: 'vừa',
-      reason: `Đảo 1-1 ở mức an toàn (${(altRatio * 100).toFixed(0)}%) — đoán nhịp đảo tiếp theo.`
-    };
-  }
-  if (pairRatio >= 0.6) {
-    return {
-      pred: streakVal,
-      conf: 'vừa',
-      reason: `Cầu đôi chiếm ${(pairRatio * 100).toFixed(0)}% — đoán giữ nhịp ${streakVal}.`
-    };
-  }
-  if (tripleRatio >= 0.2) {
-    const pred = streakVal === 'TAI' ? 'XIU' : 'TAI';
-    return {
-      pred,
-      conf: 'thấp',
-      reason: `Cầu kép 3 xuất hiện ${(tripleRatio * 100).toFixed(0)}% — nghiêng đảo sau kép.`
-    };
-  }
-  if (zigzag >= 0.7) {
-    const pred = streakVal === 'TAI' ? 'XIU' : 'TAI';
-    return {
-      pred,
-      conf: 'vừa',
-      reason: `Zigzag ${(zigzag * 100).toFixed(0)}% — chuỗi đảo mạnh, đoán ${pred}.`
-    };
-  }
-  if (Math.max(freqTai, freqXiu) >= Math.floor(total * 0.65)) {
-    const pred = freqTai > freqXiu ? 'XIU' : 'TAI';
-    return {
-      pred,
-      conf: 'thấp',
-      reason: `Thiên lệch ${freqTai}T/${freqXiu}X — kỳ vọng hồi quy, độ tin cậy thấp.`
-    };
-  }
-  const pred = avgPoint > 10.5 ? 'TAI' : 'XIU';
+  const conf = ratio >= 0.75 ? 'cao' : ratio >= 0.6 ? 'vừa' : 'thấp';
   return {
-    pred,
-    conf: 'thấp',
-    reason: `Không cầu rõ. Điểm TB = ${avgPoint.toFixed(1)}, nghiêng nhẹ ${pred}.`
+    pred: winner,
+    conf,
+    reason: notes.join(' · '),
+    score: s,
+    ratio: Number(ratio.toFixed(3))
   };
 }
 
 // ---------------------------------------------------------------- backtest
-function runBacktest(rows, window) {
+function backtest(rows, win) {
   const results = rows.map(r => r.result);
-  const points = rows.map(r => r.point);
-  const detail = [];
+  const points  = rows.map(r => r.point);
+  const detail  = [];
   let correct = 0, skipped = 0;
 
-  for (let i = window; i < results.length; i++) {
-    const pastRes = results.slice(i - window, i);
-    const pastPts = points.slice(i - window, i);
-    const { metrics } = detectPatterns(pastRes, pastPts);
-    const { pred, conf } = decide(metrics);
+  for (let i = win; i < results.length; i++) {
+    const pr = results.slice(i - win, i);
+    const pp = points.slice(i - win, i);
+    const d  = decide(pr, pp);
     const actual = results[i];
 
-    if (pred === 'SKIP') {
+    if (d.pred === 'SKIP') {
       skipped++;
-      detail.push({
-        phien: rows[i].id,
-        du_doan: 'SKIP',
-        thuc_te: actual,
-        dung: null,
-        do_tin_cay: conf
-      });
+      detail.push({ phien: rows[i].id, du_doan: 'SKIP', thuc_te: actual, dung: null, conf: d.conf });
       continue;
     }
-
-    const ok = pred === actual;
+    const ok = d.pred === actual;
     if (ok) correct++;
-    detail.push({
-      phien: rows[i].id,
-      du_doan: pred,
-      thuc_te: actual,
-      dung: ok,
-      do_tin_cay: conf
-    });
+    detail.push({ phien: rows[i].id, du_doan: d.pred, thuc_te: actual, dung: ok, conf: d.conf, ratio: d.ratio });
   }
 
   const tested = detail.length - skipped;
   return {
+    window: win,
     so_phien_test: detail.length,
     so_bo_qua: skipped,
     so_danh: tested,
@@ -308,98 +238,113 @@ function runBacktest(rows, window) {
   };
 }
 
+// rolling accuracy cho 10 phiên gần nhất (dùng cho /data)
+function recentAccuracy(rows, win, lookback = 10) {
+  const res = rows.map(r => r.result);
+  const pts = rows.map(r => r.point);
+  const hits = [];
+  for (let i = Math.max(win, res.length - lookback); i < res.length; i++) {
+    const d = decide(res.slice(i - win, i), pts.slice(i - win, i));
+    if (d.pred === 'SKIP') continue;
+    hits.push(d.pred === res[i] ? 1 : 0);
+  }
+  return hits.length ? Number((hits.reduce((a,b)=>a+b,0) / hits.length).toFixed(4)) : null;
+}
+
 // ---------------------------------------------------------------- routes
 app.get('/', async () => ({
-  service: '68gb-md5-pattern',
-  status: 'ok',
-  endpoints: ['/68gb', '/68gb/backtest', '/health']
+  service: '68gb-md5-predictor-v2',
+  endpoints: ['/vanhoa', '/data', '/health']
 }));
 
 app.get('/health', async () => ({
   status: 'ok',
-  cache_age: Math.round((Date.now() - cache.ts) / 1000)
+  cache_age: Math.round((Date.now() - cache.ts) / 1000),
+  cached_rows: cache.list ? cache.list.length : 0
 }));
 
-app.get('/68gb', {
-  schema: {
-    querystring: {
-      type: 'object',
-      properties: {
-        window: { type: 'integer', minimum: 10, maximum: 100, default: ANALYZE_WINDOW }
-      }
-    }
-  }
+// ---- /vanhoa  → dự đoán phiên tiếp theo (JSON gọn để bot tiêu thụ)
+app.get('/vanhoa', {
+  schema: { querystring: { type: 'object', properties: {
+    window: { type: 'integer', minimum: 15, maximum: 60, default: DEFAULT_WIN }
+  }}}
 }, async (req, reply) => {
-  const window = req.query.window || ANALYZE_WINDOW;
+  const win = req.query.window || DEFAULT_WIN;
   let data;
-  try {
-    data = await fetchHistory();
-  } catch (e) {
-    return reply.code(502).send({ error: `upstream error: ${String(e)}` });
-  }
+  try { data = await fetchHistory(); }
+  catch (e) { return reply.code(502).send({ error: String(e) }); }
+
   const rows = data.list;
-  if (rows.length < window) {
-    return reply.code(400).send({ error: `cần ít nhất ${window} phiên, hiện có ${rows.length}` });
-  }
-  const recent = rows.slice(-window);
+  if (rows.length < win)
+    return reply.code(400).send({ error: `cần ≥ ${win} phiên, có ${rows.length}` });
+
+  const recent = rows.slice(-win);
   const results = recent.map(r => r.result);
-  const points = recent.map(r => r.point);
-  const { labels, metrics } = detectPatterns(results, points);
-  const { pred, conf, reason } = decide(metrics);
-  const latestId = rows[rows.length - 1].id;
+  const points  = recent.map(r => r.point);
+  const d = decide(results, points);
+  const latest = rows[rows.length - 1];
 
   return {
     game: '68GB_MD5',
-    phien_du_doan: latestId + 1,
-    du_doan: pred,
-    do_tin_cay: conf,
-    pattern: labels,
-    ly_do: reason,
-    canh_bao: 'Có bộ lọc an toàn. Nếu dự đoán là SKIP, khuyên bạn nên bỏ qua phiên này.'
+    phien_hien_tai: latest.id,
+    phien_du_doan: latest.id + 1,
+    du_doan: d.pred,
+    do_tin_cay: d.conf,
+    ti_le_tin_hieu: d.ratio ?? null,
+    diem_so: d.score,
+    ly_do: d.reason,
+    gan_day: {
+      streak: curStreak(results),
+      alt_ratio: Number(altRatio(results).toFixed(3)),
+      pair_ratio: Number(pairRatio(results).toFixed(3)),
+      triple_ratio: Number(tripleRatio(results).toFixed(3)),
+      zigzag: Number(zigzag(results).toFixed(3))
+    },
+    acc_10_phien: recentAccuracy(rows, win, 10),
+    cached: !!data.cached
   };
 });
 
-app.get('/68gb/backtest', {
-  schema: {
-    querystring: {
-      type: 'object',
-      properties: {
-        window: { type: 'integer', minimum: 10, maximum: 50, default: 20 },
-        limit: { type: 'integer', minimum: 20, maximum: 500, default: 200 }
-      }
-    }
-  }
+// ---- /data  → trả toàn bộ phiên đã có + đối chiếu dự đoán vs thực tế
+// dùng để verify: mỗi dòng có du_doan (dựa trên win phiên trước) và thuc_te
+app.get('/data', {
+  schema: { querystring: { type: 'object', properties: {
+    window: { type: 'integer', minimum: 15, maximum: 60, default: DEFAULT_WIN },
+    limit:  { type: 'integer', minimum: 10, maximum: 500, default: 100 }
+  }}}
 }, async (req, reply) => {
-  const window = req.query.window || 20;
-  const limit = req.query.limit || 200;
+  const win   = req.query.window || DEFAULT_WIN;
+  const limit = req.query.limit  || 100;
   let data;
-  try {
-    data = await fetchHistory();
-  } catch (e) {
-    return reply.code(502).send({ error: `upstream error: ${String(e)}` });
-  }
-  if (data.list.length < window + 5) {
-    return reply.code(400).send({ error: 'không đủ dữ liệu để backtest' });
-  }
-  const sample = data.list.length > limit ? data.list.slice(-limit) : data.list;
-  return runBacktest(sample, window);
+  try { data = await fetchHistory(); }
+  catch (e) { return reply.code(502).send({ error: String(e) }); }
+
+  if (data.list.length < win + 2)
+    return reply.code(400).send({ error: 'không đủ dữ liệu' });
+
+  const bt = backtest(data.list, win);
+  const rows = data.list.length > limit ? data.list.slice(-limit) : data.list;
+
+  return {
+    window: win,
+    ti_le_dung: bt.ti_le_dung,
+    so_danh: bt.so_danh,
+    so_dung: bt.so_dung,
+    so_bo_qua: bt.so_bo_qua,
+    acc_10_phien: recentAccuracy(data.list, win, 10),
+    chi_tiet_50: bt.chi_tiet,
+    du_lieu_gan_nhat: rows.map(r => ({
+      phien: r.id, ket_qua: r.result, diem: r.point, md5: r.md5
+    }))
+  };
 });
 
 // ---------------------------------------------------------------- start
 const start = async () => {
   try {
-    const port = Number(process.env.PORT || 3000);
-    await app.listen({ port, host: '0.0.0.0' });
-    app.log.info(`listening on ${port}`);
-  } catch (err) {
-    app.log.error(err);
-    process.exit(1);
-  }
+    await app.listen({ port: Number(process.env.PORT || 3000), host: '0.0.0.0' });
+    app.log.info('listening');
+  } catch (err) { app.log.error(err); process.exit(1); }
 };
-
 start();
-
-process.on('SIGTERM', async () => {
-  await app.close();
-  process.exit(0);
-});
+process.on('SIGTERM', async () => { await app.close(); process.exit(0); });
